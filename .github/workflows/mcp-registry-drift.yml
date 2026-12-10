@@ -1,0 +1,133 @@
+name: MCP registry drift
+
+# Guards the manual step in mcp/README.md: after a bridge release the canonical
+# manifest must be committed and the registry republished. Publishing itself
+# patches only the runner's temporary checkout, so nothing else notices when the
+# tracked manifest lags behind the registry that clients install from.
+
+on:
+  schedule:
+    - cron: "30 7 * * *"
+  push:
+    branches: [main]
+    paths: ["mcp/server.json", ".github/workflows/mcp-registry-drift.yml"]
+  pull_request:
+    paths: ["mcp/server.json", ".github/workflows/mcp-registry-drift.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SERVER: io.github.bzsanti/oxidize-pdf-mcp
+  PACKAGE: oxidize-pdf
+
+jobs:
+  drift:
+    name: Manifest, PyPI and registry agree
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate manifest against the registry schema
+        run: |
+          set -euo pipefail
+          pip install --quiet jsonschema
+          curl -fsSL https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json \
+            -o /tmp/server.schema.json
+          python -c 'import json,jsonschema; jsonschema.validate(json.load(open("mcp/server.json")), json.load(open("/tmp/server.schema.json")))'
+
+      - name: Compare the three sources of truth
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+
+          server = os.environ["SERVER"]
+          package = os.environ["PACKAGE"]
+          registry = f"https://registry.modelcontextprotocol.io/v0/servers?search={server}"
+          pypi = f"https://pypi.org/pypi/{package}/json"
+
+
+          def get(url):
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  return json.load(response)
+
+
+          def from_pin(pkg):
+              for arg in pkg.get("runtimeArguments", []):
+                  if arg.get("name") == "--from":
+                      match = re.fullmatch(rf"{re.escape(package)}\[[^\]]+\]==(.+)", arg.get("value", ""))
+                      return match.group(1) if match else f"<unparsed: {arg.get('value')}>"
+              return None
+
+
+          def fields(pkg, version):
+              return {"version": version, "package": pkg.get("version"), "from": from_pin(pkg)}
+
+
+          manifest = json.load(open("mcp/server.json"))
+          local = fields(manifest["packages"][0], manifest["version"])
+
+          pypi_versions = set(get(pypi)["releases"])
+          pypi_latest = get(pypi)["info"]["version"]
+
+          latest = [
+              entry["server"]
+              for entry in get(registry).get("servers", [])
+              if entry["server"].get("name") == server
+              and entry.get("_meta", {}).get("io.modelcontextprotocol.registry/official", {}).get("isLatest")
+          ]
+          remote = fields(latest[0]["packages"][0], latest[0]["version"]) if latest else None
+
+          print(f"tracked manifest : {local}")
+          print(f"MCP registry     : {remote if remote else 'no entry marked isLatest'}")
+          print(f"PyPI             : latest {pypi_latest} (manifest declared {local['version']})")
+
+          failures = []
+          warnings = []
+
+          if len({local["version"], local["package"], local["from"]}) != 1:
+              failures.append("the tracked manifest pins three different versions (version, packages[0].version, --from)")
+
+          if remote:
+              if remote["version"] != local["version"]:
+                  if tuple(int(p) for p in remote["version"].split(".")) > tuple(int(p) for p in local["version"].split(".")):
+                      failures.append(
+                          f"the registry serves {remote['version']} while the tracked manifest says {local['version']}: "
+                          "the documented commit-back step was skipped"
+                      )
+                  else:
+                      warnings.append(
+                          f"the tracked manifest says {local['version']} but the registry still serves {remote['version']}: "
+                          "run the Publish MCP Server workflow for this version"
+                      )
+              if len({remote["version"], remote["package"], remote["from"]}) != 1:
+                  failures.append(f"the published record is internally inconsistent: {remote}")
+
+          if local["version"] not in pypi_versions:
+              failures.append(f"{package}=={local['version']} does not exist on PyPI, so the manifest cannot install")
+
+          def key(version):
+              return tuple(int(part) for part in re.split(r"[.\-+]", version) if part.isdigit())
+
+          if key(pypi_latest) > key(local["version"]):
+              warnings.append(
+                  f"{package} {pypi_latest} is on PyPI while this repository tracks {local['version']}: "
+                  "publish the registry record for it, or update the manifest"
+              )
+
+          for warning in warnings:
+              print(f"::warning title=MCP registry drift::{warning}")
+          for failure in failures:
+              print(f"::error title=MCP registry drift::{failure}")
+
+          if failures:
+              print(f"FAIL: {len(failures)} drift error(s), {len(warnings)} warning(s)")
+              sys.exit(1)
+          print(f"OK: manifest, registry and PyPI are consistent ({len(warnings)} warning(s))")
+          PY

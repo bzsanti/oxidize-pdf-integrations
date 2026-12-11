@@ -11,6 +11,44 @@
 This repo hosts multiple integrations; each section is scoped per integration.
 See [RELEASING.md](./RELEASING.md) for tag and versioning conventions.
 
+## [mcp-v0.25.0] - 2026-12-10
+
+### Fixed
+
+- Synchronize the canonical `mcp/server.json` with `oxidize-pdf` 0.25.0 (Rust
+  core 5.7.0). The registry had been republished for 0.21.0 and 0.23.0 without
+  the matching commit-back, so the tracked manifest stayed five bridge releases
+  behind the record clients install from.
+- Add `.github/workflows/mcp-registry-drift.yml`: a scheduled and manifest-scoped
+  check that the tracked manifest, the registry entry flagged `isLatest` and PyPI
+  agree. It fails on a lagging manifest, on three-field disagreement inside
+  either record, and on a declared version missing from PyPI; it warns when the
+  manifest is ahead of the registry, which is the state between merging the
+  manifest and running the publish workflow.
+
+### Added
+
+- Publish `io.github.bzsanti/oxidize-pdf-mcp` 0.25.0 through the `Publish MCP
+  Server` workflow (run `48540639654`, 2026-12-10). The registry now resolves
+  `oxidize-pdf[mcp]==0.25.0` instead of 0.23.0, which carried Rust core 5.5.6.
+
+### Verification
+
+- `uvx --from "oxidize-pdf[mcp]==0.25.0" oxidize-mcp` completes the 2025-06-18
+  handshake in 6.1 s and reports 12 tools and 5 resources; `oxidize://version`
+  returns `{oxidize_pdf: 0.25.0, mcp_server: 1.0.0}`. The serialized
+  `tools/list` payload is 21,909 characters against 21,789 for 0.23.0, the
+  difference being five `destructiveHint` annotations.
+- The manifest validates against the 2025-12-11 registry schema with
+  `jsonschema`, the same check the `Test MCP packaging` job runs.
+
+### Compatibility
+
+- No change to the server implementation, the tool catalog or the plugin. The
+  handshake `serverInfo.version` stays 1.0.0 by design and is asserted by
+  `oxidize-python/tests/mcp_tests/test_stdio.py`; see the Version fields section
+  in `mcp/README.md`.
+
 ## [mcp-v0.19.0] - 2026-09-24
 
 ### Changed
